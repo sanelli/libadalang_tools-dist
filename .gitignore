@@ -1,5 +1,21 @@
-# Object file
+# Object / Ada build
 *.o
-
-# Ada Library Information
 *.ali
+*.stderr
+*.stdout
+*.tmp
+
+# Alire / GNAT
+alire/
+obj/
+bin/
+lib/
+config/
+prefix/
+dist/
+*.zip
+*.sha256
+
+# Editor / OS
+.DS_Store
+.idea/

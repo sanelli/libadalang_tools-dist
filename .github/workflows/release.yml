@@ -1,0 +1,186 @@
+name: Build and release libadalang_tools
+
+# Builds every entry in matrix.json. Optionally attaches all zips to a product
+# GitHub Release (tag from the workflow input, e.g. v1.0) marked as latest.
+# Zip names do not include the product release tag.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Product release tag to create/update (e.g. v1.0). Required when create_release is true.'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: 'Create/update the GitHub release and mark it latest'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  matrix:
+    name: Load build matrix
+    runs-on: ubuntu-26.04
+    outputs:
+      include: ${{ steps.load.outputs.include }}
+      release_tag: ${{ steps.load.outputs.release_tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Load matrix.json
+        id: load
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v jq >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends jq
+          fi
+
+          tag="${{ inputs.release_tag }}"
+          if [[ "${{ inputs.create_release }}" == "true" && -z "$tag" ]]; then
+            echo "error: release_tag is required when create_release is true (e.g. v1.0)" >&2
+            exit 1
+          fi
+
+          include="$(jq -c '.include' matrix.json)"
+          count="$(jq '.include | length' matrix.json)"
+          if [[ "$count" -lt 1 ]]; then
+            echo "error: matrix.json include[] is empty" >&2
+            exit 1
+          fi
+          echo "include=${include}" >>"$GITHUB_OUTPUT"
+          echo "release_tag=${tag}" >>"$GITHUB_OUTPUT"
+          echo "Release tag: ${tag:-"(pack only, no publish)"}"
+          echo "Matrix entries (${count}):"
+          jq -r '.include[] | "  - \(.libadalang_tools_version) / \(.runner_image) / \(.arch) / gnat_native=\(.gnat_native_version) / alire=\(.alire_version)"' matrix.json
+
+  pack:
+    name: Pack ${{ matrix.libadalang_tools_version }} ${{ matrix.runner_image }} ${{ matrix.arch }}
+    needs: matrix
+    runs-on: ${{ matrix.runner_image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Export matrix env
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "LIBADALANG_TOOLS_VERSION=${{ matrix.libadalang_tools_version }}" >>"$GITHUB_ENV"
+          echo "RUNNER_IMAGE=${{ matrix.runner_image }}" >>"$GITHUB_ENV"
+          echo "ARCH=${{ matrix.arch }}" >>"$GITHUB_ENV"
+          echo "GNAT_NATIVE_VERSION=${{ matrix.gnat_native_version }}" >>"$GITHUB_ENV"
+          echo "ALIRE_VERSION=${{ matrix.alire_version }}" >>"$GITHUB_ENV"
+          echo "Asset: libadalang_tools-${{ matrix.libadalang_tools_version }}-${{ matrix.runner_image }}-${{ matrix.arch }}.zip"
+
+      - name: Set up Alire and GNAT
+        uses: alire-project/setup-alire@v6
+        with:
+          version: ${{ matrix.alire_version }}
+          toolchain: gnat_native=${{ matrix.gnat_native_version }} gprbuild
+          cache: true
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libgmp-dev zip patchelf binutils
+
+      - name: Build and pack
+        run: |
+          chmod +x scripts/build-and-pack.sh
+          ./scripts/build-and-pack.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libadalang_tools-${{ matrix.libadalang_tools_version }}-${{ matrix.runner_image }}-${{ matrix.arch }}
+          path: |
+            dist/assets/*.zip
+            dist/assets/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish release ${{ needs.matrix.outputs.release_tag }}
+    needs: [matrix, pack]
+    if: github.event.inputs.create_release == 'true'
+    runs-on: ubuntu-26.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.matrix.outputs.release_tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download all pack artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.zip' -o -name '*.sha256' \) -exec cp -v {} release-assets/ \;
+          ls -la release-assets/
+          count="$(find release-assets -name '*.zip' | wc -l | tr -d ' ')"
+          if [[ "$count" -lt 1 ]]; then
+            echo "error: no zip assets to publish" >&2
+            exit 1
+          fi
+          echo "zip_count=${count}" >>"$GITHUB_OUTPUT"
+
+      - name: Create or update release (latest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo "error: empty release tag" >&2
+            exit 1
+          fi
+          TITLE="libadalang_tools-dist ${TAG}"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "Distribution release \`${TAG}\` (marked **latest**)."
+            echo
+            echo "Zip asset names do **not** include this release tag. They are:"
+            echo
+            echo '```text'
+            echo 'libadalang_tools-<LIBADALANG_TOOLS_VERSION>-<RUNNER_IMAGE>-<ARCH>.zip'
+            echo '```'
+            echo
+            echo "Matrix used for this cut (from \`matrix.json\`):"
+            echo
+            echo '```text'
+            jq -r '.include[] | "- \(.libadalang_tools_version) | \(.runner_image) | \(.arch) | gnat_native=\(.gnat_native_version) | alire=\(.alire_version)"' matrix.json
+            echo '```'
+            echo
+            echo "Install via the composite action (\`release: latest\` or \`${TAG}\`), or:"
+            echo
+            echo '```bash'
+            echo "gh release download ${TAG} --repo sanelli/libadalang_tools-dist --pattern 'libadalang_tools-*.zip'"
+            echo 'unzip libadalang_tools-*.zip && source env.sh'
+            echo '```'
+          } >"$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG}"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+          else
+            echo "Creating release ${TAG}"
+            gh release create "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+          fi
+
+          gh release upload "$TAG" release-assets/* --clobber
+          echo "Published ${{ steps.assets.outputs.zip_count }} zip(s) on ${TAG} (latest)"

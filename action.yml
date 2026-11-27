@@ -1,0 +1,208 @@
+name: Setup libadalang_tools
+description: >
+  Download a prebuilt libadalang_tools distribution zip from this repository's
+  GitHub Releases (asset named with libadalang_tools version + runner image + arch).
+author: sanelli
+
+inputs:
+  version:
+    description: libadalang_tools crate version encoded in the asset name (e.g. 26.0.0)
+    required: true
+    default: '26.0.0'
+  runner-image:
+    description: >
+      Runner image label used in the asset name (e.g. ubuntu-26.04).
+      Empty = auto-detect from the current runner (Ubuntu only for now).
+    required: false
+    default: ''
+  arch:
+    description: Architecture label in the asset name (x86_64 or aarch64). Empty = auto-detect.
+    required: false
+    default: ''
+  release:
+    description: >
+      Product release tag to download from (e.g. v1.0). Use "latest" for the
+      release marked latest on the repository.
+    required: false
+    default: 'latest'
+  repository:
+    description: GitHub repository that hosts the releases
+    required: false
+    default: 'sanelli/libadalang_tools-dist'
+  github-token:
+    description: Token with permission to read releases (needed for private repos)
+    required: false
+    default: ${{ github.token }}
+  cache:
+    description: Cache the downloaded zip across workflow runs
+    required: false
+    default: 'true'
+  destination:
+    description: Directory to extract into (created if missing; relative to workspace unless absolute)
+    required: false
+    default: '.libadalang_tools'
+
+outputs:
+  prefix:
+    description: Absolute path of the extracted distribution prefix
+    value: ${{ steps.final.outputs.prefix }}
+  asset:
+    description: Release asset file name that was downloaded
+    value: ${{ steps.resolve.outputs.asset }}
+  runner-image:
+    description: Runner image label used for the download
+    value: ${{ steps.resolve.outputs.runner_image }}
+  release:
+    description: Release tag that was used (resolved latest → concrete tag when possible)
+    value: ${{ steps.resolve.outputs.release }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve asset identity
+      id: resolve
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_RUNNER_IMAGE: ${{ inputs.runner-image }}
+        INPUT_ARCH: ${{ inputs.arch }}
+        INPUT_RELEASE: ${{ inputs.release }}
+      run: |
+        set -euo pipefail
+
+        version="${INPUT_VERSION}"
+        runner_image="${INPUT_RUNNER_IMAGE}"
+        arch="${INPUT_ARCH}"
+        release="${INPUT_RELEASE:-latest}"
+
+        if [[ -z "$runner_image" ]]; then
+          if [[ -f /etc/os-release ]]; then
+            # shellcheck disable=SC1091
+            source /etc/os-release
+            if [[ "${ID:-}" == "ubuntu" && -n "${VERSION_ID:-}" ]]; then
+              runner_image="ubuntu-${VERSION_ID}"
+            else
+              echo "error: cannot auto-detect runner-image (ID=${ID:-unknown}); pass inputs.runner-image" >&2
+              exit 1
+            fi
+          else
+            echo "error: /etc/os-release missing; pass inputs.runner-image (e.g. ubuntu-26.04)" >&2
+            exit 1
+          fi
+        fi
+
+        if [[ -z "$arch" ]]; then
+          case "$(uname -m)" in
+            x86_64|amd64) arch="x86_64" ;;
+            aarch64|arm64) arch="aarch64" ;;
+            *)
+              echo "error: unsupported architecture $(uname -m); pass inputs.arch" >&2
+              exit 1
+              ;;
+          esac
+        fi
+
+        asset="libadalang_tools-${version}-${runner_image}-${arch}.zip"
+
+        echo "runner_image=${runner_image}" >>"$GITHUB_OUTPUT"
+        echo "arch=${arch}" >>"$GITHUB_OUTPUT"
+        echo "asset=${asset}" >>"$GITHUB_OUTPUT"
+        echo "release=${release}" >>"$GITHUB_OUTPUT"
+        echo "version=${version}" >>"$GITHUB_OUTPUT"
+        echo "Resolved asset ${asset} from release ${release}"
+
+    - name: Resolve destination path
+      id: dest
+      shell: bash
+      env:
+        INPUT_DEST: ${{ inputs.destination }}
+      run: |
+        set -euo pipefail
+        dest="${INPUT_DEST}"
+        if [[ "$dest" != /* ]]; then
+          dest="${GITHUB_WORKSPACE}/${dest}"
+        fi
+        mkdir -p "$dest"
+        echo "path=${dest}" >>"$GITHUB_OUTPUT"
+
+    - name: Cache distribution zip
+      if: inputs.cache == 'true'
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.dest.outputs.path }}/.download
+        key: libadalang_tools-${{ inputs.release }}-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.runner_image }}-${{ steps.resolve.outputs.arch }}
+
+    - name: Download release asset
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ inputs.repository }}
+        RELEASE: ${{ steps.resolve.outputs.release }}
+        ASSET: ${{ steps.resolve.outputs.asset }}
+        DEST: ${{ steps.dest.outputs.path }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${DEST}/.download"
+        echo "Downloading ${ASSET} from ${REPO} release ${RELEASE}"
+
+        download_args=(--repo "$REPO" --pattern "$ASSET" --pattern "${ASSET}.sha256" --dir "${DEST}/.download" --clobber)
+        if [[ "$RELEASE" == "latest" ]]; then
+          if ! gh release download "${download_args[@]}"; then
+            echo "error: could not download ${ASSET} from latest release of ${REPO}" >&2
+            echo "Available releases:" >&2
+            gh release list --repo "$REPO" >&2 || true
+            exit 1
+          fi
+        else
+          if ! gh release view "$RELEASE" --repo "$REPO" >/dev/null 2>&1; then
+            echo "error: release tag ${RELEASE} not found in ${REPO}" >&2
+            echo "Available releases:" >&2
+            gh release list --repo "$REPO" >&2 || true
+            exit 1
+          fi
+          if ! gh release download "$RELEASE" "${download_args[@]}"; then
+            echo "error: asset ${ASSET} missing from release ${RELEASE}" >&2
+            gh release view "$RELEASE" --repo "$REPO" >&2 || true
+            exit 1
+          fi
+        fi
+
+        (
+          cd "${DEST}/.download"
+          if [[ -f "${ASSET}.sha256" ]]; then
+            sha256sum -c "${ASSET}.sha256"
+          fi
+        )
+
+    - name: Extract and export environment
+      id: final
+      shell: bash
+      env:
+        DEST: ${{ steps.dest.outputs.path }}
+        ASSET: ${{ steps.resolve.outputs.asset }}
+      run: |
+        set -euo pipefail
+        zip_path="${DEST}/.download/${ASSET}"
+        if [[ ! -f "$zip_path" ]]; then
+          echo "error: missing ${zip_path}" >&2
+          exit 1
+        fi
+        prefix="${DEST}/prefix"
+        rm -rf "$prefix"
+        mkdir -p "$prefix"
+        unzip -qo "$zip_path" -d "$prefix"
+        if [[ -f "$prefix/env.sh" ]]; then
+          # shellcheck disable=SC1091
+          source "$prefix/env.sh"
+        fi
+        echo "${prefix}/bin" >>"$GITHUB_PATH"
+        if [[ -d "${prefix}/lib" ]]; then
+          echo "LD_LIBRARY_PATH=${prefix}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >>"$GITHUB_ENV"
+        fi
+        echo "prefix=${prefix}" >>"$GITHUB_OUTPUT"
+        echo "Installed binaries:"
+        ls -l "${prefix}/bin"
+        command -v gnatmetric
+        gnatmetric --version || gnatmetric --help | head -5
